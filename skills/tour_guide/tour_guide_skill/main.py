@@ -1,24 +1,53 @@
 # SPDX-License-Identifier: MIT
 """tour_guide — 展厅导览技能.
 
-一次调用讲一个区域: `introduce(area="前台")` 返回该区域的介绍文案, 调用方
-(pilot / 模型) 原样播报给用户. 技能没有游标, 也不记得"讲到第几站": 区域之间
-相互独立, 顺序写在 CAPABILITY.md 里由模型决定怎么走.
+三个 MCP 工具:
+- list_areas(): 按导览顺序返回 `{area, coordinate}` 站点列表, 模型据此规划路线。
+- introduce(area): 返回该区域的介绍文案, 调用方(pilot / 模型)原样播报给用户。
+  技能没有游标, 也不记得"讲到第几站": 区域之间相互独立, 顺序写在部署 manifest 的
+  `config.areas` 里(区域清单的唯一来源), 由模型决定怎么走。
+- search(query): 联网搜索, 游客问到讲解词以外的问题时使用; 实现见 websearch.py。
 
 介绍文案不是代码, 是场地数据: 放在 robonix_manifest.yaml 的 `config.areas`,
-由 `on_init` 解析校验 —— 换一段串词是改配置, 不是改这个文件. 配置里没有兜底:
-漏配或配错让 CMD_INIT 失败, 好过拿占位场地糊弄用户.
+由 `on_init` 解析校验 —— 换一段串词是改配置, 不是改这个文件. 每一项是一个
+`{area, coordinate, narration}` 整体: 校验按整组做, 不合格的那一组丢弃,
+不会留下一堆对不齐的并行数组; 一组都不合格才让 CMD_INIT 失败.
 """
 import logging
+from dataclasses import dataclass
 
 from robonix_api import Skill, Ok, Err
+
+from . import websearch
 
 tour_guide = Skill(id="tour_guide", namespace="robonix/skill/tour_guide")
 
 # Codegen output: the typed dataclasses derived from
-# capabilities/lib/tour_guide/srv/IntroduceArea.srv. Available after
+# capabilities/lib/tour_guide/{srv,msg}/*. Available after
 # `rbnx codegen --mcp` runs.
-from tour_guide_mcp import IntroduceArea_Request, IntroduceArea_Response  # noqa: E402
+from tour_guide_mcp import (  # noqa: E402
+    AreaPoint,
+    IntroduceArea_Request,
+    IntroduceArea_Response,
+    ListAreas_Request,
+    ListAreas_Response,
+    WebSearch_Request,
+    WebSearch_Response,
+)
+
+
+@dataclass
+class TourArea:
+    """Internal representation of one stop — never split into parallel arrays.
+
+    This is storage, not a contract: `config.areas` is validated into these
+    groups as a whole, and `list_areas()` projects only `area` + `coordinate`
+    out of them. The narration stays inside the skill and is served one stop
+    at a time by `introduce()`.
+    """
+    area: str
+    coordinate: list
+    narration: str
 
 log = logging.getLogger("tour_guide")
 logging.basicConfig(level=logging.INFO, format="[tour_guide] %(levelname)s %(message)s")
@@ -30,7 +59,7 @@ logging.basicConfig(level=logging.INFO, format="[tour_guide] %(levelname)s %(mes
 NOT_ACTIVE_TEXT = "(skill not yet activated)"
 
 # What a caller that names an area the script doesn't have gets back. The
-# names are CAPABILITY.md's to list, not the tool's: echoing them here would
+# names are `config.areas`' to list, not the tool's: echoing them here would
 # make a mistyped call look like a successful listing.
 UNKNOWN_AREA_TEXT = "(没有这个区域)"
 
@@ -44,57 +73,119 @@ _state = {
 }
 
 
-def _validate_areas(raw) -> "list[dict] | str":
-    """Normalize a `config.areas` value, or return an error string.
+def _validate_areas(raw) -> "list[TourArea]":
+    """Normalize `config.areas` into whole `{area, coordinate, narration}` groups.
 
-    The error string goes into the CMD_INIT reply as-is, so it names the
-    offending entry by index — a venue script with five stops should not fail
-    with "somewhere in your config".
+    Each entry is validated as one unit — a bad entry must not leave a name
+    without its narration, or a narration without its coordinate. An entry
+    that fails any check is dropped with a warning and the rest of the route
+    stays usable; only an empty result fails CMD_INIT.
+
+    Dropped entries are logged by index and area name, so a venue script that
+    lost a stop is visible in the boot log instead of silently missing.
     """
-    if not isinstance(raw, list) or not raw:
-        return "must be a non-empty list of {name, coordinate, description}"
+    if not isinstance(raw, list):
+        return []
     areas = []
+    seen = set()
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
-            return f"[{i}] must be a mapping with name, coordinate, description"
-        if not all(str(item.get(k) or "").strip() for k in ("name", "description")):
-            return f"[{i}] needs a non-blank name and description"
+            log.warning("config.areas[%d] dropped: not a mapping", i)
+            continue
+        area = str(item.get("area") or "").strip()
+        narration = str(item.get("narration") or "").strip()
         coord = item.get("coordinate")
+        if not area or not narration:
+            log.warning("config.areas[%d] dropped: needs non-blank area and narration", i)
+            continue
         if not isinstance(coord, (list, tuple)) or len(coord) != 3 or not all(
             isinstance(v, (int, float)) for v in coord
         ):
-            return f"[{i}] coordinate must be three numbers (x, y, z), got {coord!r}"
+            log.warning(
+                "config.areas[%d] (%s) dropped: coordinate must be three numbers "
+                "(x, y, yaw), got %r", i, area, coord,
+            )
+            continue
+        if area in seen:
+            log.warning("config.areas[%d] dropped: duplicate area %r", i, area)
+            continue
+        seen.add(area)
         areas.append(
-            {
-                "name": str(item["name"]).strip(),
-                "coordinate": [float(v) for v in coord],
-                "description": str(item["description"]).strip(),
-            }
+            TourArea(
+                area=area,
+                coordinate=[float(v) for v in coord],
+                narration=narration,
+            )
         )
     return areas
 
 
-# ── @tour_guide.mcp: the actual LLM-callable tool ────────────────────────
+# ── @tour_guide.mcp: the actual LLM-callable tools ───────────────────────
 # Description for pilot's tool-picker comes from the docstring.
 # Pilot uses it verbatim when deciding whether to dispatch this skill.
 @tour_guide.mcp("robonix/skill/tour_guide/introduce")
 def introduce(req: IntroduceArea_Request) -> IntroduceArea_Response:
     """导览技能: 传入区域名, 返回该区域的介绍文案, 由调用方原样播报给用户.
 
-    一次调用只讲一个区域; 区域清单和顺序见本技能的 CAPABILITY.md.
-    没有持久化状态, 同一区域可以重复讲.
+    一次调用只讲一个区域; 区域清单、顺序和坐标见部署 manifest 的
+    `skill.tour_guide.config.areas`. 没有持久化状态, 同一区域可以重复讲.
     """
     # if not _state["active"]:
     #    return IntroduceArea_Response(narration=NOT_ACTIVE_TEXT)
 
     # Exact name match, trimmed only: the name IS the calling key, and
-    # CAPABILITY.md lists it, so a caller has no other spelling to guess at.
+    # config.areas lists it, so a caller has no other spelling to guess at.
     log.info("introduce(area=%r)", req.area)
     key = (req.area or "").strip()
-    area = next((a for a in _state["areas"] if a["name"] == key), None)
+    area = next((a for a in _state["areas"] if a.area == key), None)
     return IntroduceArea_Response(
-        narration=area["description"] if area else UNKNOWN_AREA_TEXT
+        narration=area.narration if area else UNKNOWN_AREA_TEXT
     )
+
+
+@tour_guide.mcp("robonix/skill/tour_guide/list_areas")
+def list_areas(req: ListAreas_Request) -> ListAreas_Response:
+    """获取导览区域清单: 按导览顺序返回所有站点的区域名和坐标.
+
+    返回 `areas` 列表, 顺序即导览顺序; 每一项是 `{area, coordinate}`,
+    其中 `area` 可直接作为 introduce(area=<区域名>) 的入参,
+    `coordinate` 是 `[x, y, yaw]`. 讲解词不在这里返回, 由 introduce() 提供.
+    清单来自部署 manifest 的 `config.areas`, 本工具只是把它读出来.
+    """
+    areas = _state["areas"]
+    log.info("list_areas() -> %d areas", len(areas))
+    return ListAreas_Response(
+        areas=[AreaPoint(area=a.area, coordinate=a.coordinate) for a in areas]
+    )
+
+
+@tour_guide.mcp("robonix/skill/tour_guide/search")
+def search(req: WebSearch_Request) -> WebSearch_Response:
+    """联网搜索: 游客问到讲解词以外的问题时, 传入查询关键词, 返回最相关的若干条搜索结果(标题/链接/摘要).
+
+    导览流程本身不依赖本工具; 只在需要补充资料(机构/技术/人物/活动等)时调用,
+    然后把结果用自己的话转述给游客, 不要照着格式化结果念.
+
+    回答风格(重要):
+    - 用口语化的讲解语气回答, 像面对面和游客聊天, 不要书面语、不要念搜索结果的格式.
+    - 直接说结论, 一两句话说清答案; 大段分析、推理过程和搜索结果原文都不要输出.
+
+    查询建议:
+    - 优先用机构/事物的官方全称, 不要用简称.
+    - 单个词搜不准时, 拆成多个独立关键词分别搜索, 再交叉比对.
+    """
+    query = (req.query or "").strip()
+    if not query:
+        return WebSearch_Response(results="(查询为空)")
+
+    log.info("search(query=%r, backend=%s)", query, websearch.backend())
+    try:
+        results = websearch.do_search(query)
+    except Exception as e:
+        log.warning("search failed: %s", e)
+        return WebSearch_Response(results=f"(搜索失败: {type(e).__name__})")
+
+    return WebSearch_Response(results=websearch.format_results(results))
 
 
 # ── Lifecycle ────────────────────────────────────────────────────────
@@ -102,14 +193,16 @@ def introduce(req: IntroduceArea_Request) -> IntroduceArea_Response:
 def init(cfg: dict):
     """REGISTERED → INACTIVE. Parse and validate `config.areas` — the tour
     script is venue data, so this is where a mis-provisioned venue fails,
-    before any call can reach a user."""
+    before any call can reach a user. Individual bad entries are dropped by
+    `_validate_areas`; CMD_INIT only fails when no entry survives."""
     areas = _validate_areas(cfg.get("areas"))
-    if isinstance(areas, str):
-        log.error("init failed: config.areas %s", areas)
-        return Err(f"config.areas {areas}")
+    if not areas:
+        log.error("init failed: config.areas has no valid {area, coordinate, narration} entry")
+        return Err("config.areas has no valid {area, coordinate, narration} entry")
 
     _state["areas"] = areas
-    log.info("init ok: %d areas", len(areas))
+    websearch.configure(cfg)
+    log.info("init ok: %d valid areas", len(areas))
     return Ok()
 
 
@@ -132,6 +225,7 @@ def deactivate():
 @tour_guide.on_shutdown
 def shutdown():
     """any → TERMINATED. Last-chance cleanup."""
+    websearch.close()
     return Ok()
 
 
