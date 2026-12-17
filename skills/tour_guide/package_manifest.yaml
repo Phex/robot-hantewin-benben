@@ -1,7 +1,7 @@
 manifestVersion: 1
 
 package:
-  name: robonix.skill.template.tour_guide
+  name: robonix.skill.tour_guide
   version: 0.1.0
   description: Tour guide skill — narrates the venue area by area, and searches the web for visitor questions.
   tags: [skill, tour_guide, search]

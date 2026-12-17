@@ -86,7 +86,7 @@ controller_server:
 
       # Limit ordinary path-following angular corrections to reduce
       # left-right oscillation on straight paths.
-      max_vel_theta: 0.6
+      max_vel_theta: 0.3
 
       min_speed_xy: 0.0
       max_speed_xy: 0.5
