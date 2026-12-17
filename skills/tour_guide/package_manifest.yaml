@@ -21,11 +21,18 @@ start: bash scripts/start.sh
 capabilities:
   - name: robonix/skill/tour_guide/driver
     path: capabilities/driver.v1.toml
+    transport: grpc
   - name: robonix/skill/tour_guide/introduce
     path: capabilities/tour_guide.v1.toml
+    transport: mcp
   - name: robonix/skill/tour_guide/list_areas
     path: capabilities/list_areas.v1.toml
+    transport: mcp
   - name: robonix/skill/tour_guide/search
     path: capabilities/search.v1.toml
+    transport: mcp
+  - name: robonix/skill/tour_guide/kb_search
+    path: capabilities/kb_search.v1.toml
+    transport: mcp
 
 depends: []

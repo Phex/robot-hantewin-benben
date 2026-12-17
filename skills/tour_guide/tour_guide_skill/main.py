@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 """tour_guide — 展厅导览技能.
 
-三个 MCP 工具:
+四个 MCP 工具:
 - list_areas(): 按导览顺序返回 `{area, coordinate}` 站点列表, 模型据此规划路线。
 - introduce(area): 返回该区域的介绍文案, 调用方(pilot / 模型)原样播报给用户。
   技能没有游标, 也不记得"讲到第几站": 区域之间相互独立, 顺序写在部署 manifest 的
   `config.areas` 里(区域清单的唯一来源), 由模型决定怎么走。
+- kb_search(query): 本地知识库查询(北大信研院官网知识库), 返回置信度 + 查询内容;
+  实现见 kb.py / rag.py。
 - search(query): 联网搜索, 游客问到讲解词以外的问题时使用; 实现见 websearch.py。
+  本地知识库置信度低或查不到时再用它补充。
 
 介绍文案不是代码, 是场地数据: 放在 robonix_manifest.yaml 的 `config.areas`,
 由 `on_init` 解析校验 —— 换一段串词是改配置, 不是改这个文件. 每一项是一个
@@ -18,7 +21,7 @@ from dataclasses import dataclass
 
 from robonix_api import Skill, Ok, Err
 
-from . import websearch
+from . import kb, websearch
 
 tour_guide = Skill(id="tour_guide", namespace="robonix/skill/tour_guide")
 
@@ -29,6 +32,8 @@ from tour_guide_mcp import (  # noqa: E402
     AreaPoint,
     IntroduceArea_Request,
     IntroduceArea_Response,
+    KbSearch_Request,
+    KbSearch_Response,
     ListAreas_Request,
     ListAreas_Response,
     WebSearch_Request,
@@ -159,6 +164,40 @@ def list_areas(req: ListAreas_Request) -> ListAreas_Response:
     )
 
 
+@tour_guide.mcp("robonix/skill/tour_guide/kb_search")
+def kb_search(req: KbSearch_Request) -> KbSearch_Response:
+    """本地知识库查询: 在浙江省北大信息技术高等研究院(北大信研院)官网知识库中检索, 返回置信度和查询到的内容.
+
+    知识库包含研究院概况、研究中心与实验室、首席科学家、联合实验室、创新平台、
+    创业园与合作企业、招聘信息、历年新闻等. 导览中游客问到讲解词以外的问题时,
+    优先调用本工具; 它不联网、速度快.
+
+    返回字段:
+    - confidence: 0~1 的置信度. >= 0.45 说明本地知识库命中较好, 直接根据 content
+      用口语化的讲解语气回答, 不要照念原文.
+    - confidence < 0.45 说明本地知识库覆盖不足, 不要硬答, 改用 search(query) 联网搜索.
+    - content: 检索到的知识库原文片段(含来源标题/日期/链接), 仅用于组织答案, 不要输出原文.
+
+    查询建议:
+    - 用完整问句效果好(如「研究院的首席科学家有哪些」).
+    - 返回低置信度时, 可换关键词再调用一次本工具, 仍低再用 search().
+    """
+    query = (req.query or "").strip()
+    if not query:
+        return KbSearch_Response(confidence=0.0, content="(查询为空)")
+
+    log.info("kb_search(query=%r, threshold=%.2f)", query, kb.threshold())
+    try:
+        confidence, content = kb.query(query)
+    except Exception as e:
+        log.warning("kb_search failed: %s", e)
+        return KbSearch_Response(
+            confidence=0.0, content=f"(本地知识库查询失败: {type(e).__name__})"
+        )
+
+    return KbSearch_Response(confidence=confidence, content=content)
+
+
 @tour_guide.mcp("robonix/skill/tour_guide/search")
 def search(req: WebSearch_Request) -> WebSearch_Response:
     """联网搜索: 游客问到讲解词以外的问题时, 传入查询关键词, 返回最相关的若干条搜索结果(标题/链接/摘要).
@@ -202,6 +241,7 @@ def init(cfg: dict):
 
     _state["areas"] = areas
     websearch.configure(cfg)
+    kb.configure(cfg)
     log.info("init ok: %d valid areas", len(areas))
     return Ok()
 
@@ -226,6 +266,7 @@ def deactivate():
 def shutdown():
     """any → TERMINATED. Last-chance cleanup."""
     websearch.close()
+    kb.close()
     return Ok()
 
 

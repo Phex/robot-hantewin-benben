@@ -41,3 +41,15 @@ config:
   backend: baidu
   max_results: 5
   timeout_s: 10
+
+  # ── kb_search() 本地知识库检索的可选配置, 全部有默认值, 不配也能工作 ──
+  #
+  # 知识库分块随技能打包在 tour_guide_skill/data/chunks.jsonl, 默认无需配置.
+  #
+  # kb_chunks_path           string. 分块 JSONL 路径; 相对路径按包根目录解析.
+  #                          默认 tour_guide_skill/data/chunks.jsonl.
+  # kb_top_k                 int, 1-10, 默认 5. 返回给模型的原文分块条数.
+  # kb_confidence_threshold  number, 0-1, 默认 0.45. 低于该值视为本地知识库
+  #                          覆盖不足, 模型应改用 search() 联网搜索.
+  kb_top_k: 5
+  kb_confidence_threshold: 0.45
