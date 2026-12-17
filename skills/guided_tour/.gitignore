@@ -1,5 +1,0 @@
-rbnx-build/
-__pycache__/
-*.pyc
-logs/
-.pytest_cache/
